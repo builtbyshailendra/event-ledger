@@ -4,6 +4,7 @@
 //	ledger demo    [-transfers 5000]   everything in one process, then the checks
 //	ledger relay   -db URL -nats URL
 //	ledger project -db URL -nats URL -name balances
+//	ledger repair-demo                 a lost webhook found and recovered from the provider's history
 package main
 
 import (
@@ -23,7 +24,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: ledger demo|relay|project [flags]")
+		fmt.Fprintln(os.Stderr, "usage: ledger demo|repair-demo|relay|project [flags]")
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
@@ -33,6 +34,17 @@ func main() {
 		n := fs.Int("transfers", 5000, "number of transfers")
 		_ = fs.Parse(args)
 		if err := demo(*admin, *n); err != nil {
+			fail(err)
+		}
+		return
+	}
+	if cmd == "repair-demo" {
+		fs := flag.NewFlagSet("repair-demo", flag.ExitOnError)
+		admin := fs.String("admin", "postgres://postgres@127.0.0.1:5433/postgres?sslmode=disable", "maintenance database URL")
+		out := fs.String("out", "", "write the result as JSON here")
+		docs := fs.String("docs", "", "write the result as docs/repair-data.js here")
+		_ = fs.Parse(args)
+		if err := repairDemo(*admin, *out, *docs); err != nil {
 			fail(err)
 		}
 		return

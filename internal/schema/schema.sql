@@ -65,3 +65,14 @@ CREATE TABLE IF NOT EXISTS views.statement (
     amount     bigint NOT NULL,
     PRIMARY KEY (consumer, account, event_id)
 );
+
+-- Reconciliation with an outside provider's delivery history: how far each
+-- source has been checked. Updated after every complete page, so a run that
+-- stops keeps what it had confirmed.
+CREATE SCHEMA IF NOT EXISTS repair;
+
+CREATE TABLE IF NOT EXISTS repair.checkpoint (
+    source     text PRIMARY KEY,
+    checked_to timestamptz NOT NULL,   -- every provider event before this was found in the ledger
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);

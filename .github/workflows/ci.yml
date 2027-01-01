@@ -31,3 +31,5 @@ jobs:
         run: go test -count=1 -timeout 15m ./...
       - name: demo, then its own checks
         run: go run ./cmd/ledger demo -transfers 2000
+      - name: a lost webhook, found and recovered (fails if anything is applied twice or left missing)
+        run: go run ./cmd/ledger repair-demo
