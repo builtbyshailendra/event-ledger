@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>event-ledger: a webhook that never arrived</title>
+<style>
+  :root { --bg:#fff; --fg:#1c1c1c; --muted:#666; --line:#ddd; --ok:#1a7f37; --bad:#c62828; --warn:#9a6700; --panel:#f6f7f9; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141414; --fg:#eee; --muted:#aaa; --line:#333; --ok:#4cc36b; --bad:#ff6b6b; --warn:#e3b341; --panel:#1e1e1e; } }
+  body { font: 15px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--fg); margin: 0 auto; max-width: 1040px; padding: 24px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.lead { color: var(--muted); margin: 0 0 18px; }
+  .steps { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  button { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg); cursor: pointer; }
+  button[aria-pressed="true"] { border-color: var(--fg); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+  .panel h2 { font-size: 15px; margin: 0 0 8px; }
+  .rows { max-height: 360px; overflow: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+  td, th { text-align: left; padding: 3px 6px; border-top: 1px solid var(--line); }
+  tr.gap td { color: var(--bad); font-weight: 600; }
+  tr.fixed td { color: var(--ok); font-weight: 600; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  .note { margin: 14px 0; padding: 10px 14px; border-left: 3px solid var(--line); }
+  .totals { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 16px; }
+  @media (max-width: 760px) { .totals { grid-template-columns: repeat(2, 1fr); } }
+  .num { font-size: 22px; font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>A webhook that never arrived, found and recovered</h1>
+<p class="lead">An hour of payments, one a minute, from a payments provider. One callback is lost on the way in. Every check inside the system still passes, because the system is consistent with itself. Only the provider's own history shows the gap.</p>
+
+<div class="steps" id="steps" role="group" aria-label="Steps"></div>
+<div class="note" id="what"></div>
+
+<div class="grid">
+  <div class="panel">
+    <h2>The provider's history</h2>
+    <div class="rows"><table><thead><tr><th>Payment</th><th>Time</th><th>Account</th><th>Amount</th><th>Webhook</th><th>In the ledger</th></tr></thead><tbody id="rows"></tbody></table></div>
+  </div>
+  <div class="panel">
+    <h2>Balances</h2>
+    <table><thead><tr><th>Account</th><th>Projection</th><th>If every payment arrived once</th><th>Gap</th></tr></thead><tbody id="bal"></tbody></table>
+    <p class="muted" id="local"></p>
+    <h2>This run</h2>
+    <div id="run" class="muted">No run in this step.</div>
+  </div>
+</div>
+
+<div class="totals" id="totals"></div>
+<p class="muted">Data: <code>go run ./cmd/ledger repair-demo</code> against PostgreSQL 16 and an embedded NATS server, written to <code>docs/repair-data.js</code>.</p>
+
+<script src="repair-data.js"></script>
+<script>
+(function () {
+  const d = window.REPAIR;
+  const notes = [
+    "pay-023's webhook was lost before it reached the receiver. The provider logged the delivery as failed. The ledger, the stream and the projection agree with each other, so the local check finds nothing.",
+    "A dry run reads the provider's history in bounded pages and compares each payment ID with the ledger's commands. It names pay-023 and writes nothing, not even a checkpoint.",
+    "The repair run sends pay-023 through the same receiver the webhook uses, so it goes through the ledger, outbox, relay and projector like any other payment. The provider then retries the original callback: the ledger's idempotency key is the payment ID, so it lands once.",
+    "The provider logs pay-061 late, dated 09:30:30, inside a window run 1 already checked. Its webhook failed too.",
+    "Run 2 starts 15 minutes before its checkpoint, finds pay-061 and recovers it, then reaches the end. The projection matches the provider's history."
+  ];
+  const fmt = n => n.toLocaleString("en-US");
+  const hhmm = t => t.slice(11, 19);
+  const steps = document.getElementById("steps");
+  let prevMissing = new Set();
+  d.steps.forEach((s, i) => {
+    const b = document.createElement("button");
+    b.textContent = (i + 1) + ". " + s.step;
+    b.onclick = () => show(i);
+    steps.appendChild(b);
+  });
+  function show(i) {
+    const s = d.steps[i];
+    [...steps.children].forEach((b, j) => b.setAttribute("aria-pressed", String(i === j)));
+    document.getElementById("what").textContent = notes[i] || "";
+    const fixed = new Set(((s.run && s.run.found) || []).filter(f => f.outcome === "recovered").map(f => f.id));
+    const rows = document.getElementById("rows");
+    rows.innerHTML = "";
+    s.rows.forEach(r => {
+      const tr = document.createElement("tr");
+      if (!r.in_ledger) tr.className = "gap";
+      else if (fixed.has(r.id)) tr.className = "fixed";
+      [r.id, hhmm(r.at), r.account, fmt(r.amount), r.delivery || "", r.in_ledger ? (fixed.has(r.id) ? "recovered" : "yes") : "no"]
+        .forEach(v => { const td = document.createElement("td"); td.textContent = v; tr.appendChild(td); });
+      rows.appendChild(tr);
+    });
+    const hot = rows.querySelector("tr.gap, tr.fixed");
+    if (hot && hot.scrollIntoView) hot.scrollIntoView({ block: "center" });
+    const bal = document.getElementById("bal");
+    bal.innerHTML = "";
+    Object.keys(s.reference).sort().forEach(a => {
+      const p = s.projection[a] || 0, ref = s.reference[a], gap = ref - p;
+      const tr = document.createElement("tr");
+      [a, fmt(p), fmt(ref), gap ? "+" + fmt(gap) + " missing" : "none"].forEach((v, k) => {
+        const td = document.createElement("td"); td.textContent = v;
+        if (k === 3) td.className = gap ? "bad" : "ok";
+        tr.appendChild(td);
+      });
+      bal.appendChild(tr);
+    });
+    document.getElementById("local").textContent = "Local check (projection against the ledger): " +
+      (s.local_check_diffs === 0 ? "0 accounts differ." : s.local_check_diffs + " accounts differ.");
+    const run = document.getElementById("run");
+    if (!s.run) { run.textContent = "No run in this step."; run.className = "muted"; }
+    else {
+      const r = s.run, cp = t => t.startsWith("0001") ? "none" : hhmm(t);
+      run.className = "";
+      run.textContent = (r.dry_run ? "Dry run. " : "Repair run. ") + "Read from " + hhmm(r.from) + ": " + r.pages + " pages, " +
+        r.listed + " listed, " + r.repeats + " listed twice where pages overlap. Found " +
+        (r.found.length ? r.found.map(f => f.id + " (" + f.outcome + ")").join(", ") : "nothing") +
+        ". Checkpoint " + cp(r.checkpoint_was) + " to " + cp(r.checkpoint_now) + (r.reached_end ? ", reached the end." : ", more to read next run.");
+    }
+  }
+  const t = document.getElementById("totals");
+  [["Payments the runs named", d.missing_named.length ? d.missing_named.map(x => x.split(" ")[0]).filter((v, i, a) => a.indexOf(v) === i).length : 0],
+   ["Applied twice", d.duplicate_effects], ["Still missing at the end", d.unresolved_gaps],
+   ["Projection matched after the last run", d.lag_ms.toFixed(0) + " ms"]].forEach(([k, v]) => {
+    const p = document.createElement("div"); p.className = "panel";
+    p.innerHTML = '<div class="num"></div><div class="muted"></div>';
+    p.firstChild.textContent = v; p.lastChild.textContent = k; t.appendChild(p);
+  });
+  show(0);
+})();
+</script>
+</body>
+</html>

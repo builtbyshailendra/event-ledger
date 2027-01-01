@@ -10,6 +10,7 @@ Built pairing with Claude Code, as a learning project. Runs on this laptop only:
 - **No lost or invented events.** With the transactional outbox, killing the relay at any of four points always ends with each committed event in the stream exactly once. The two dual-write designs lost 30 of 30 or invented 30 of 30 events under the same crashes.
 - **No double-applied events.** Consumers record each event ID in the same transaction as the change and ack after commit. Killed at three points, they always converge; the two planted consumer bugs (ack first, no de-duplication) corrupt every account.
 - **Chaos:** 78,891 events through 87 process kills, 30 database connection cuts and 35 NATS restarts, with the stream and the projection exact.
+- **Gaps nothing inside can see.** A webhook lost before it arrives leaves the system consistent with itself, so every local check passes. A bounded reconciler reads the provider's own history, names the missing payment, and recovers it through the normal intake; a retried original callback during the repair still applies once. It also finds a payment the provider logged late, behind its checkpoint. ([Step 5](#step-5-a-webhook-that-never-arrived))
 - **Two lessons with numbers:** JetStream's deduplication is a window (200 events stored twice once it passed), so consumer-side idempotency is the real guarantee. And a relay that tracks "the highest id published" silently loses a transaction that commits late.
 
 Learning notes and explain-it questions: [LEARN.md](LEARN.md). Interview brief: [`../briefs/event-ledger.md`](../briefs/event-ledger.md).
@@ -144,10 +145,40 @@ That's 78,891 events through 87 kills, 30 connection cuts and 35 NATS restarts, 
 
 **What broke:** the first chaos run reported 0 takeovers, 0 duplicates and 0 skipped redeliveries, which can't be right with 15 kills. The test was wrong, not the system: the supervisor replaced each process's log buffer after the process had started writing to the original. Fixed; the counts above are real.
 
+<!-- repair -->
+### Step 5: a webhook that never arrived
+
+Everything above keeps the ledger, the stream and the projections in step with each other. None of it can notice a payment that never reached the ledger at all: a provider sends a webhook, a load balancer times out, the provider logs the delivery as failed and gives up. The projection still matches the ledger, the stream still matches the commands, and `check.Projection` reports 0 differences.
+
+The `repair` package compares the ledger with the provider's own history:
+
+- **Bounded runs.** Each run reads at most `MaxPages` pages of the provider's "list events" history and stops. It starts `Lookback` (15 minutes) before its checkpoint, because providers log some events late, and page boundaries overlap, so the same payment can be listed twice in one run.
+- **A dry run first.** It names every provider payment whose ID isn't a ledger command, and writes nothing, not even the checkpoint.
+- **Repairs take the normal path.** A repair run sends each missing payment through the same `Receiver` the webhook uses, so it goes through the ledger, outbox, relay and projector like any other event. The ledger's idempotency key is the provider's payment ID, so the original callback arriving during the repair still applies once.
+- **An incomplete page stops the run.** A partial page can't prove anything is missing. The run keeps the checkpoint from the last complete page, and the next run carries on from there.
+
+`go run ./cmd/ledger repair-demo` plays one morning: 60 payments, one a minute, with pay-023's webhook lost, pages of 10 and at most 5 pages a run.
+
+| Step | Provider has | Not in the ledger | Projection short by | Local check |
+|---|---|---|---|---|
+| After the morning | 60 | pay-023 | 261 | 0 differences |
+| Dry run (5 pages, 4 listed twice) | 60 | pay-023, named | 261 | 0 differences |
+| Repair run 1, original callback retried meanwhile | 60 | none | 0 | 0 differences |
+| Provider logs pay-061 late, dated 09:30:30 | 61 | pay-061 | 555 | 0 differences |
+| Repair run 2, from 09:30 (checkpoint 09:45 minus 15 min) | 61 | none | 0 | 0 differences |
+
+At the end: 0 payments applied twice, 0 still missing, 0 stored twice in the stream, and the projection matched the provider's history about 190 ms after the last run. The column that matters is the last one: the local check said 0 the whole time, including the two steps where money was missing.
+
+Controls in `repair/repair_test.go`: with no lookback, the late payment behind the checkpoint is never seen; an incomplete third page stops run 1 at 09:18 and run 2 finds the gap after it; twenty copies of the original callback racing the repair leave one deposit. The step-by-step view is in [`docs/repair.html`](docs/repair.html) (open it locally), with its data in `docs/repair-data.js` and `results/repair.json`.
+
+This is reconciliation, not a delivery guarantee: it closes gaps a run can see, up to the provider's history and the lookback. A payment the provider logs later than the lookback, or never lists, stays missing.
+<!-- /repair -->
+
 ## Run it
 
 ```bash
 go run ./cmd/ledger demo -transfers 5000    # everything in one process, then the checks
+go run ./cmd/ledger repair-demo             # a lost webhook, found in the provider's history and recovered
 go test ./...                               # about 3 minutes; needs PostgreSQL on 127.0.0.1:5433
 go test ./e2e -run TestChaos -args -chaos-seeds 3 -chaos-duration 30s
 ```
@@ -170,4 +201,5 @@ projection check: 0 accounts differ from the ledger
 - **The outbox is never cleaned up.** Real systems delete or partition old published rows.
 - **The stream keeps everything** so projections can be rebuilt. At scale that needs snapshots or compaction.
 - **The relay's advisory lock isn't a fence.** A paused relay can publish after losing it; deduplication makes that harmless here.
+- **The provider is a fake.** `repair.Provider` stands in for a real provider's list-events API; the paging, overlap, late entries and partial pages are modelled on how those APIs behave, not tested against one.
 - CI (badge above) was added when the project was published, 20 Nov 2026, after the build.
